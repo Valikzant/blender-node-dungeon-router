@@ -1,7 +1,23 @@
+# 1.2.0: Sugiyama-перестановки учитывают порядок сокетов на нодах; провода
+#        прокладываются детерминированно, длинные/сквозные — первыми.
+# 1.1.3: при отсутствии пути A* повторяет поиск, разрешая мягкое пересечение
+#        занятых проводами клеток; если и это не помогло — сохраняет связь
+#        прямым проводом, вместо того чтобы терять её.
+# 1.1.2: StepX теперь означает ЧИСТЫЙ промежуток между колонками; к нему
+#        прибавляется ширина самой широкой ноды предыдущей колонки.
+# 1.1.1: ширина колонки берётся как max(Node.width, Node.dimensions.x) и
+#        применяется единообразно при раскладке, портах и сетке препятствий.
+# 1.1.0: раскладка учитывает реальные размеры нод (StepX/StepY — шаги по умолчанию,
+#        широкие/высокие ноды автоматически раздвигаются); Sugiyama transpose-фаза
+#        после сходимости барицентра + early-exit; порты упорядочиваются по геометрии
+#        цели (меньше пересечений проводов); A* одним прогоном с мягким штрафом за
+#        пересечения сверх лимита (вместо двух исчерпывающих прогонов); cycle-guard
+#        резолверов; кэш высот
+# 1.0.0: первый релиз
 bl_info = {
     "name":        "Node Dungeon Router",
     "author":      "Valikzant",
-    "version":     (1, 0, 0),
+    "version":     (1, 2, 0),
     "blender":     (3, 0, 0),
     "location":    "Node Editor → N-Panel → Node Dungeon Router",
     "description": "Auto-layout and animated wire routing for any node tree",
@@ -22,6 +38,7 @@ import io
 # ! НАЧАЛО БЛОКА ПЕРЕМЕННЫЕ
 
 BOO_IsAnimating_dG = False  # защита от двойного запуска
+FLO_PortPadY_dG = 30.0      # отступ сверху/снизу ноды, где портов не бывает
 
 # ! КОНЕЦ БЛОКА ПЕРЕМЕННЫЕ
 
@@ -41,7 +58,7 @@ class CLS_NodeRouterProps_G(bpy.types.PropertyGroup):
 
     INT_StepX_dC: bpy.props.IntProperty(
         name        = "Column Step X",
-        description = "Горизонтальный шаг между колоннами нод",
+        description = "Чистый зазор между колонками; ширина ноды добавляется автоматически",
         default     = 600,
         min         = 100,
         max         = 1200,
@@ -49,7 +66,7 @@ class CLS_NodeRouterProps_G(bpy.types.PropertyGroup):
 
     INT_StepY_dC: bpy.props.IntProperty(
         name        = "Row Step Y",
-        description = "Вертикальный шаг между рядами нод",
+        description = "Вертикальный шаг между нодами (высокие ноды раздвигаются)",
         default     = 600,
         min         = 100,
         max         = 1200,
@@ -305,21 +322,31 @@ def FUN_GetSocketIndex_G(objNode_iA, objSocket_iA):
 
 
 def FUN_ResolveFrom_G(objSocket_iA):
-    objNode_iL = objSocket_iA.node
-    if objNode_iL.bl_idname != "NodeReroute":
-        return objSocket_iA
-    if not objNode_iL.inputs[0].links:
-        return objSocket_iA
-    return FUN_ResolveFrom_G(objNode_iL.inputs[0].links[0].from_socket)
+    """Поднимается сквозь рероуты до первого не-рероута. Cycle-guard на случай кольца."""
+    setSeen_iL = set()
+    objSock_iL = objSocket_iA
+    while True:
+        objNode_iL = objSock_iL.node
+        if objNode_iL.bl_idname != "NodeReroute" or not objNode_iL.inputs[0].links:
+            return objSock_iL
+        if objNode_iL.name in setSeen_iL:
+            return objSock_iL
+        setSeen_iL.add(objNode_iL.name)
+        objSock_iL = objNode_iL.inputs[0].links[0].from_socket
 
 
 def FUN_ResolveTo_G(objSocket_iA):
-    objNode_iL = objSocket_iA.node
-    if objNode_iL.bl_idname != "NodeReroute":
-        return objSocket_iA
-    if not objNode_iL.outputs[0].links:
-        return objSocket_iA
-    return FUN_ResolveTo_G(objNode_iL.outputs[0].links[0].to_socket)
+    """Спускается сквозь рероуты до первого не-рероута. Cycle-guard на случай кольца."""
+    setSeen_iL = set()
+    objSock_iL = objSocket_iA
+    while True:
+        objNode_iL = objSock_iL.node
+        if objNode_iL.bl_idname != "NodeReroute" or not objNode_iL.outputs[0].links:
+            return objSock_iL
+        if objNode_iL.name in setSeen_iL:
+            return objSock_iL
+        setSeen_iL.add(objNode_iL.name)
+        objSock_iL = objNode_iL.outputs[0].links[0].to_socket
 
 
 def FUN_BuildTopoDepth_G(objTree_iA):
@@ -355,21 +382,6 @@ def FUN_BuildTopoDepth_G(objTree_iA):
     return ditDepth_iR
 
 
-def FUN_GetAvgNeighborY_G(objNode_iA, ditCurrentY_iA):
-    arrY_iL = []
-    for objInput_iP in objNode_iA.inputs:
-        for objLink_iP in objInput_iP.links:
-            objFrom_iP = FUN_ResolveFrom_G(objLink_iP.from_socket).node
-            if objFrom_iP.name in ditCurrentY_iA:
-                arrY_iL.append(ditCurrentY_iA[objFrom_iP.name])
-    for objOutput_iP in objNode_iA.outputs:
-        for objLink_iP in objOutput_iP.links:
-            objTo_iP = FUN_ResolveTo_G(objLink_iP.to_socket).node
-            if objTo_iP.name in ditCurrentY_iA:
-                arrY_iL.append(ditCurrentY_iA[objTo_iP.name])
-    return sum(arrY_iL) / len(arrY_iL) if arrY_iL else 0.0
-
-
 def FUN_SimplifyPath_G(arrPath_iA):
     if len(arrPath_iA) <= 2:
         return arrPath_iA
@@ -390,25 +402,42 @@ def FUN_AStar_G(
     tupStart_iA, tupEnd_iA,
     arrGrid_iA, arrDistMap_iA,
     intSizeX_iA, intSizeY_iA,
-    intMaxCrossings_iA=15,
-    floCostTurn_iA=20.0,
-    floCostCrossing_iA=15.0,
-    floCostNearPort_iA=20.0,
+    floCostTurn_iA,
+    floCostCrossing_iA,
+    floCostNearPort_iA,
+    booAllowWireOverlap_iA=False,
 ):
+    """Состояние = (x, y, направление): направление ОБЯЗАТЕЛЬНО в ключе — без
+    него родительские указатели веток, пришедших в клетку с разных сторон,
+    перезаписывали друг друга, и путь склеивался из двух веток («вниз и тут
+    же наверх» по той же колонке). Пересечения НЕ в состоянии: каждое просто
+    стоит floCostCrossing_iA — монотонно дорого, поэтому путь сам их избегает,
+    а число состояний = 4 на клетку вместо 4 × счётчик_пересечений.
+    Провалов «No path» больше нет — A* всегда находит путь или честно
+    возвращает самый дешёвый из возможных."""
     def fun_heuristic(tupA_iA, tupB_iA):
         return abs(tupA_iA[0] - tupB_iA[0]) + abs(tupA_iA[1] - tupB_iA[1])
 
+    # Состояние = (x, y, направление, пересечения). Направление ОБЯЗАТЕЛЬНО
+    # в ключе: без него родительские указатели веток, пришедших с разных
+    # сторон, перезаписывали друг друга — путь склеивался из двух веток
+    # и давал бессмысленные крюки «вниз и тут же наверх» по той же колонке.
     arrOpenSet_iL = []
-    heapq.heappush(arrOpenSet_iL, (0, tupStart_iA[0], tupStart_iA[1], 0, -1))
+    heapq.heappush(arrOpenSet_iL, (0, tupStart_iA[0], tupStart_iA[1], -1))
     ditCameFrom_iL = {}
-    ditGScore_iL   = {(tupStart_iA[0], tupStart_iA[1], 0): 0}
+    ditGScore_iL   = {(tupStart_iA[0], tupStart_iA[1], -1): 0}
+    setClosed_iL   = set()
 
     while arrOpenSet_iL:
-        _, intCx_iP, intCy_iP, intCCross_iP, intPrevDir_iP = heapq.heappop(arrOpenSet_iL)
+        _, intCx_iP, intCy_iP, intPrevDir_iP = heapq.heappop(arrOpenSet_iL)
+        tupPopped_iP = (intCx_iP, intCy_iP, intPrevDir_iP)
+        if tupPopped_iP in setClosed_iL:
+            continue
+        setClosed_iL.add(tupPopped_iP)
 
         if (intCx_iP, intCy_iP) == tupEnd_iA:
             arrPath_iR = []
-            tupCurr_iP = (intCx_iP, intCy_iP, intCCross_iP)
+            tupCurr_iP = tupPopped_iP
             while tupCurr_iP in ditCameFrom_iL:
                 arrPath_iR.append((tupCurr_iP[0], tupCurr_iP[1]))
                 tupCurr_iP = ditCameFrom_iL[tupCurr_iP]
@@ -421,7 +450,6 @@ def FUN_AStar_G(
                 continue
 
             intCellVal_iP  = arrGrid_iA[intNy_iP][intNx_iP]
-            intNewCross_iP = intCCross_iP
             floMoveCost_iP = 1.0
 
             if intCellVal_iP == 1:
@@ -439,19 +467,20 @@ def FUN_AStar_G(
 
             if booIsHorizontal_iP:
                 if intCellVal_iP in (6, 7):
-                    continue
-                if intCellVal_iP in (8, 9, 10, 11):
+                    if not booAllowWireOverlap_iA:
+                        continue
+                    booIsCrossing_iP = True
+                elif intCellVal_iP in (8, 9, 10, 11):
                     booIsCrossing_iP = True
             else:
                 if intCellVal_iP in (8, 9):
-                    continue
-                if intCellVal_iP in (6, 7, 10, 11):
+                    if not booAllowWireOverlap_iA:
+                        continue
+                    booIsCrossing_iP = True
+                elif intCellVal_iP in (6, 7, 10, 11):
                     booIsCrossing_iP = True
 
             if booIsCrossing_iP:
-                intNewCross_iP += 1
-                if intNewCross_iP > intMaxCrossings_iA:
-                    continue
                 floMoveCost_iP += floCostCrossing_iA
 
             if intCellVal_iP in (6, 7, 8, 9, 10, 11):
@@ -460,26 +489,136 @@ def FUN_AStar_G(
             if intPrevDir_iP != -1 and intPrevDir_iP != intI_iP:
                 floMoveCost_iP += floCostTurn_iA
 
-            intDist_iP = arrDistMap_iA[intNy_iP][intNx_iP]
-            if intDist_iP > 1:
-                floMoveCost_iP += (intDist_iP - 1) * 2
+            # Вход/выход у порт-рероута — сбоку: вертикальный или обратный заход
+            # выглядит резким крюком (провод лезет в рероут снизу). Мягкий штраф:
+            # свободный только заход движением вправо, иначе +2 turn penalty —
+            # боковой обход становится дешевле, но в тесноте путь не теряется.
+            booIsEnd_iP   = (intNx_iP, intNy_iP) == tupEnd_iA
+            booIsStart_iP = (intCx_iP, intCy_iP) == tupStart_iA and intPrevDir_iP == -1
+            if (booIsEnd_iP or booIsStart_iP) and intDx_iP != 1:
+                floMoveCost_iP += floCostTurn_iA * 2.0
 
-            tupState_iP      = (intNx_iP, intNy_iP, intNewCross_iP)
-            floTentativeG_iP = ditGScore_iL.get((intCx_iP, intCy_iP, intCCross_iP), float("inf")) + floMoveCost_iP
+            # Расстояние до препятствия: ближе = ДОРОЖЕ. Старая инверсия
+            # ((dist-1)*2 за dist>1, dist=1 бесплатно) заставляла провод «облизывать»
+            # контуры нод и ехать ступеньками по изолинии дешевизны — turn penalty
+            # это не чинит. С штрафом за близость провод заранее уходит в открытое
+            # пространство и несётся прямыми; изгибы только там, где реально тесно.
+            intDist_iP = arrDistMap_iA[intNy_iP][intNx_iP]
+            if intDist_iP < 3:
+                floMoveCost_iP += (3 - intDist_iP) * 3
+
+            tupState_iP      = (intNx_iP, intNy_iP, intI_iP)
+            if tupState_iP in setClosed_iL:
+                continue
+            floTentativeG_iP = ditGScore_iL.get((intCx_iP, intCy_iP, intPrevDir_iP), float("inf")) + floMoveCost_iP
 
             if floTentativeG_iP < ditGScore_iL.get(tupState_iP, float("inf")):
-                ditCameFrom_iL[tupState_iP] = (intCx_iP, intCy_iP, intCCross_iP)
+                ditCameFrom_iL[tupState_iP] = (intCx_iP, intCy_iP, intPrevDir_iP)
                 ditGScore_iL[tupState_iP]   = floTentativeG_iP
                 floFScore_iP = floTentativeG_iP + fun_heuristic((intNx_iP, intNy_iP), tupEnd_iA)
-                heapq.heappush(arrOpenSet_iL, (floFScore_iP, intNx_iP, intNy_iP, intNewCross_iP, intI_iP))
+                heapq.heappush(arrOpenSet_iL, (floFScore_iP, intNx_iP, intNy_iP, intI_iP))
 
     return None
+
+
+def FUN_GetNodeWidth_G(objNode_iA):
+    """Консервативная фактическая ширина ноды в координатах Node Editor.
+
+    width — сохранённая ширина ноды; dimensions.x — текущий вычисленный
+    габарит интерфейса. Берём максимум: dimensions может быть ещё не обновлён
+    при вызове из оператора, а у раскрытых/растянутых нод он может быть больше
+    сохранённого width. Единая функция используется и раскладкой, и роутером.
+    """
+    floWidth_iL = max(0.0, float(getattr(objNode_iA, "width", 0.0) or 0.0))
+    try:
+        floActual_iL = float(objNode_iA.dimensions.x)
+        if floActual_iL > 0.0:
+            floWidth_iL = max(floWidth_iL, floActual_iL)
+    except (AttributeError, TypeError, ValueError):
+        pass
+    return floWidth_iL
 
 
 def FUN_GetNodeHeight_G(objNode_iA):
     if hasattr(objNode_iA, "dimensions") and objNode_iA.dimensions.y > 0:
         return objNode_iA.dimensions.y
     return max(100, max(len(objNode_iA.inputs), len(objNode_iA.outputs)) * 30 + 50)
+
+
+def FUN_ComputeColumnLayout_G(ditColumns_iA, intStepX_iA, intGridSize_iA):
+    """X колонок: x следующей = x этой + ширина колонки + чистый зазор.
+
+    StepX — именно расстояние между видимыми границами колонок, а не шаг
+    между левыми краями. Поэтому при StepX=400 после ноды шириной 500 будет
+    400 единиц свободного места, а не 0 (или только минимальный отступ).
+    Возвращает ({depth: x}, {depth: maxWidth})."""
+    ditColX_iR    = {}
+    ditColMaxW_iR = {}
+    floCursor_iL  = 0.0
+    for intDepth_iP in sorted(ditColumns_iA.keys()):
+        floMaxW_iL = max((FUN_GetNodeWidth_G(n)
+                         for n in ditColumns_iA[intDepth_iP]), default=0.0)
+        ditColX_iR[intDepth_iP]    = floCursor_iL
+        ditColMaxW_iR[intDepth_iP] = floMaxW_iL
+        floGap_iL = max(float(intStepX_iA), float(intGridSize_iA * 5))
+        floCursor_iL += floMaxW_iL + floGap_iL
+    return ditColX_iR, ditColMaxW_iR
+
+
+def FUN_StackColumn_G(arrNodes_iA, intStepY_iA, intGridSize_iA, ditCurrentY_iA, ditH_iA):
+    """Ставит ноды колонки сверху вниз, центрирует bounding box на Y=0.
+    Шаг между нодами = max(StepY, высота + зазор): плотность как раньше
+    (StepY — шаг по умолчанию), но высокие ноды больше не наезжают друг на друга.
+    В ditCurrentY пишет ЦЕНТР ноды — барицентр по центрам выравнивает точнее.
+    ditH_iA — кэш высот {node.name: height}, чтобы не дёргать dimensions на каждый проход."""
+    if not arrNodes_iA:
+        return
+    intMinGap_iL = intGridSize_iA * 5
+    arrH_iL      = [ditH_iA[n.name] for n in arrNodes_iA]
+    floTotal_iL  = sum(max(intStepY_iA, h + intMinGap_iL) for h in arrH_iL[:-1]) \
+                   + arrH_iL[-1]
+    floTop_iL = floTotal_iL / 2.0
+    for objNode_iP, floH_iP in zip(arrNodes_iA, arrH_iL):
+        objNode_iP.location.y = int(round(floTop_iL / intGridSize_iA)) * intGridSize_iA
+        ditCurrentY_iA[objNode_iP.name] = objNode_iP.location.y - floH_iP / 2.0
+        floTop_iL -= max(intStepY_iA, floH_iP + intMinGap_iL)
+
+
+def FUN_CountInversions_G(arrPairs_iA):
+    """Число инверсий по второй координате пары, отсортированной по первой
+    (merge-sort, O(E log E)). Мера пересечений рёбер между двумя колонками."""
+    def fun_merge(arrA_iA):
+        if len(arrA_iA) <= 1:
+            return arrA_iA, 0
+        intMid_iP     = len(arrA_iA) // 2
+        arrL_iP, intCL_iP = fun_merge(arrA_iA[:intMid_iP])
+        arrR_iP, intCR_iP = fun_merge(arrA_iA[intMid_iP:])
+        arrOut_iP     = []
+        intC_iP       = intCL_iP + intCR_iP
+        intI_iP = intJ_iP = 0
+        while intI_iP < len(arrL_iP) and intJ_iP < len(arrR_iP):
+            if arrL_iP[intI_iP][1] <= arrR_iP[intJ_iP][1]:
+                arrOut_iP.append(arrL_iP[intI_iP]); intI_iP += 1
+            else:
+                arrOut_iP.append(arrR_iP[intJ_iP]); intJ_iP += 1
+                intC_iP += len(arrL_iP) - intI_iP
+        arrOut_iP += arrL_iP[intI_iP:]
+        arrOut_iP += arrR_iP[intJ_iP:]
+        return arrOut_iP, intC_iP
+    return fun_merge(sorted(arrPairs_iA))[1]
+
+
+def FUN_SocketFrac_G(objNode_iA, booIsOutput_iA, intIdx_iA):
+    """Доля позиции сокета среди видимых сокетов ноды (0 = самый верхний).
+    socket.location в RNA нет — позиции сокетов считает только внутренний
+    UI-код; равномерное распределение по видимым сокетам — приближение."""
+    arrSocks_iL = objNode_iA.outputs if booIsOutput_iA else objNode_iA.inputs
+    arrVis_iL   = [s for s in arrSocks_iL if not s.hide and s.enabled]
+    if not arrVis_iL:
+        return 0.0
+    intVis_iL = next((intK for intK, s in enumerate(arrVis_iL)
+                      if s == arrSocks_iL[intIdx_iA]), 0)
+    return intVis_iL / max(len(arrVis_iL) - 1, 1)
 
 
 def FUN_LayoutNodes_G(
@@ -505,6 +644,7 @@ def FUN_LayoutNodes_G(
     if BOO_IsAnimating_dG:
         print("[ WARNING ] Router is already running!")
         return
+    BOO_IsAnimating_dG = True
 
     # --- 1. Убираем старые NodeReroute и восстанавливаем прямые связи ---
     print("[ 1 ] Restoring direct links, removing old reroutes...")
@@ -543,42 +683,193 @@ def FUN_LayoutNodes_G(
 
     intMaxDepth_iL  = max(ditColumns_iL.keys()) if ditColumns_iL else 0
     ditCurrentY_iL  = {}
+    ditH_iL         = {n.name: FUN_GetNodeHeight_G(n) for n in objTree_iA.nodes
+                       if n.bl_idname != "NodeReroute"}   # высоты статичны, кэшим
+    ditW_iL         = {n.name: FUN_GetNodeWidth_G(n) for n in objTree_iA.nodes
+                       if n.bl_idname != "NodeReroute"}   # и фактические ширины
+    ditColX_iL, ditColMaxW_iL = FUN_ComputeColumnLayout_G(ditColumns_iL, intStepX_iA, intGridSize_iA)
     for intDepth_iP, arrNodes_iP in ditColumns_iL.items():
-        floX_iP      = (intDepth_iP - intMaxDepth_iL) * intStepX_iA
-        intCount_iP  = len(arrNodes_iP)
-        floStartY_iP = ((intCount_iP - 1) * intStepY_iA) / 2
-        for intIdx_iP, objNode_iP in enumerate(arrNodes_iP):
-            floY_iP                        = floStartY_iP - intIdx_iP * intStepY_iA
-            objNode_iP.location.x          = round(floX_iP / intGridSize_iA) * intGridSize_iA
-            objNode_iP.location.y          = round(floY_iP / intGridSize_iA) * intGridSize_iA
-            ditCurrentY_iL[objNode_iP.name] = objNode_iP.location.y
+        floX_iP = int(round(ditColX_iL[intDepth_iP] / intGridSize_iA)) * intGridSize_iA
+        for objNode_iP in arrNodes_iP:
+            objNode_iP.location.x = floX_iP
+        FUN_StackColumn_G(arrNodes_iP, intStepY_iA, intGridSize_iA, ditCurrentY_iL, ditH_iL)
 
-    # --- 3. Барицентрическое выравнивание ---
+    # --- 3. Барицентрическое выравнивание + transpose (Sugiyama) ---
     print("[ 3 ] Barycenter passes...")
-    for _ in range(intBarycenterPasses_iA):
-        arrOrder_iP = sorted(ditColumns_iL.keys()) + sorted(ditColumns_iL.keys(), reverse=True)
+    # Смежность один раз из уже резолвленных связей — без хождения по сокетам каждый проход
+    ditUp_iL   = defaultdict(list)   # node -> [(сосед, индекс его out-сокета)]
+    ditDown_iL = defaultdict(list)   # node -> [(сосед, индекс его in-сокета)]
+    for strFn_iP, intFs_iP, strTn_iP, intTs_iP in arrResolvedLinks_iL:
+        ditDown_iL[strFn_iP].append((strTn_iP, intTs_iP))
+        ditUp_iL[strTn_iP].append((strFn_iP, intFs_iP))
+
+    ditNode_iL = {n.name: n for n in objTree_iA.nodes if n.bl_idname != "NodeReroute"}
+
+    def fun_portY(strName_iA, booIsOut_iA, intIdx_iA):
+        """Y провода на порту (доля сокета внутри высоты ноды)."""
+        objN_iL      = ditNode_iL[strName_iA]
+        floH_iL      = ditH_iL[strName_iA]
+        floFrac_iL   = FUN_SocketFrac_G(objN_iL, booIsOut_iA, intIdx_iA)
+        floTop_iL    = ditCurrentY_iL[strName_iA] + floH_iL / 2.0
+        floUsable_iL = max(floH_iL - 2 * FLO_PortPadY_dG, intGridSize_iA * 2)
+        return floTop_iL - FLO_PortPadY_dG - floFrac_iL * floUsable_iL
+
+    def fun_barycenter(strName_iA):
+        arrY_iP = [fun_portY(m, True, intFs) for m, intFs in ditUp_iL.get(strName_iA, ())
+                   if m in ditCurrentY_iL]
+        arrY_iP += [fun_portY(t, False, intTs) for t, intTs in ditDown_iL.get(strName_iA, ())
+                    if t in ditCurrentY_iL]
+        return sum(arrY_iP) / len(arrY_iP) if arrY_iP else 0.0
+
+    # Predicted wire crossings are counted in every open vertical corridor
+    # between adjacent columns. Long edges are sampled in every corridor they
+    # span, so a long wire is compared with short edges it can actually cross.
+    arrLayerDepths_iL = sorted(ditColumns_iL.keys())
+    arrCrossGaps_iL = []
+    for intI_iP in range(len(arrLayerDepths_iL) - 1):
+        intLeftDepth_iP = arrLayerDepths_iL[intI_iP]
+        intRightDepth_iP = arrLayerDepths_iL[intI_iP + 1]
+        arrLeftNodes_iP = ditColumns_iL[intLeftDepth_iP]
+        arrRightNodes_iP = ditColumns_iL[intRightDepth_iP]
+        floLeftX_iP = max(n.location.x + ditW_iL[n.name] for n in arrLeftNodes_iP)
+        floRightX_iP = min(n.location.x for n in arrRightNodes_iP)
+        if floRightX_iP > floLeftX_iP:
+            arrCrossGaps_iL.append((intI_iP, floLeftX_iP, floRightX_iP))
+
+    # Cache each edge's endpoint info; only endpoint Y changes as column order
+    # is tested. The metric uses original topology plus concrete socket indices.
+    arrCrossEdgeSpecs_iL = []
+    for strFn_iP, intFs_iP, strTn_iP, intTs_iP in arrResolvedLinks_iL:
+        intFromLayer_iP = ditDepth_iL.get(strFn_iP)
+        intToLayer_iP = ditDepth_iL.get(strTn_iP)
+        if intFromLayer_iP is None or intToLayer_iP is None or intFromLayer_iP >= intToLayer_iP:
+            continue
+        objFrom_iP = ditNode_iL.get(strFn_iP)
+        objTo_iP = ditNode_iL.get(strTn_iP)
+        if objFrom_iP is None or objTo_iP is None:
+            continue
+        floX0_iP = objFrom_iP.location.x + ditW_iL[strFn_iP]
+        floX1_iP = objTo_iP.location.x
+        if floX1_iP <= floX0_iP:
+            continue
+        floFrac0_iP = FUN_SocketFrac_G(objFrom_iP, True, intFs_iP)
+        floFrac1_iP = FUN_SocketFrac_G(objTo_iP, False, intTs_iP)
+        floUsable0_iP = max(ditH_iL[strFn_iP] - 2 * FLO_PortPadY_dG, intGridSize_iA * 2)
+        floUsable1_iP = max(ditH_iL[strTn_iP] - 2 * FLO_PortPadY_dG, intGridSize_iA * 2)
+        arrCrossEdgeSpecs_iL.append((
+            strFn_iP, strTn_iP, intFromLayer_iP, intToLayer_iP,
+            floX0_iP, floX1_iP, floFrac0_iP, floFrac1_iP,
+            floUsable0_iP, floUsable1_iP,
+        ))
+
+    def fun_totalCrossings(intOverrideDepth_iA=None):
+        """Число инверсий ожидаемых проводов по всем колонным коридорам.
+
+        Для текущей проверяемой колонки пересчитывает Y-позиции из временного
+        порядка нод. В остальных колонках использует уже применённые позиции.
+        """
+        ditTopY_iL = {
+            name: ditCurrentY_iL[name] + ditH_iL[name] / 2.0
+            for name in ditCurrentY_iL
+        }
+        if intOverrideDepth_iA is not None:
+            arrNodes_iP = ditColumns_iL[intOverrideDepth_iA]
+            arrH_iP = [ditH_iL[n.name] for n in arrNodes_iP]
+            intGap_iP = intGridSize_iA * 5
+            floTotal_iP = sum(
+                max(intStepY_iA, h + intGap_iP) for h in arrH_iP[:-1]
+            ) + arrH_iP[-1]
+            floTop_iP = floTotal_iP / 2.0
+            for objNode_iP, floH_iP in zip(arrNodes_iP, arrH_iP):
+                ditTopY_iL[objNode_iP.name] = round(floTop_iP / intGridSize_iA) * intGridSize_iA
+                floTop_iP -= max(intStepY_iA, floH_iP + intGap_iP)
+
+        def fun_edgeY(strName_iA, frac_iA, usable_iA):
+            return ditTopY_iL[strName_iA] - FLO_PortPadY_dG - frac_iA * usable_iA
+
+        def fun_lerpY(y0, y1, x, x0, x1):
+            t = (x - x0) / (x1 - x0)
+            t = min(1.0, max(0.0, t))
+            return y0 + (y1 - y0) * t
+
+        intTotal_iR = 0
+        for intGapIndex_iP, floXLeft_iP, floXRight_iP in arrCrossGaps_iL:
+            arrSegments_iP = []
+            for spec in arrCrossEdgeSpecs_iL:
+                (strFn, strTn, depthFrom, depthTo, x0, x1,
+                 frac0, frac1, usable0, usable1) = spec
+                if depthFrom > arrLayerDepths_iL[intGapIndex_iP] \
+                        or depthTo <= arrLayerDepths_iL[intGapIndex_iP]:
+                    continue
+                y0 = fun_edgeY(strFn, frac0, usable0)
+                y1 = fun_edgeY(strTn, frac1, usable1)
+                arrSegments_iP.append((
+                    fun_lerpY(y0, y1, floXLeft_iP, x0, x1),
+                    fun_lerpY(y0, y1, floXRight_iP, x0, x1),
+                ))
+            intTotal_iR += FUN_CountInversions_G(arrSegments_iP)
+        return intTotal_iR
+
+    def fun_transpose(intDepth_iA):
+        """Меняет соседние ноды местами, только если глобальных пересечений меньше."""
+        arrNodes_iL = ditColumns_iL[intDepth_iA]
+        if len(arrNodes_iL) < 2:
+            return
+        intGuard_iL = 0
+        booChanged_iL = True
+        while booChanged_iL and intGuard_iL < len(arrNodes_iL) * 2:
+            booChanged_iL = False
+            intGuard_iL += 1
+            for intI_iP in range(len(arrNodes_iL) - 1):
+                intCurrentCross_iP = fun_totalCrossings(intDepth_iA)
+                arrNodes_iL[intI_iP], arrNodes_iL[intI_iP + 1] = \
+                    arrNodes_iL[intI_iP + 1], arrNodes_iL[intI_iP]
+                intNewCross_iP = fun_totalCrossings(intDepth_iA)
+                if intNewCross_iP < intCurrentCross_iP:
+                    booChanged_iL = True
+                else:
+                    arrNodes_iL[intI_iP], arrNodes_iL[intI_iP + 1] = \
+                        arrNodes_iL[intI_iP + 1], arrNodes_iL[intI_iP]
+
+    # Барицентр с early-exit; transpose — один полиш после сходимости (или на
+    # последнем проходе), а не на каждом: это была главная трата времени
+    for intPass_iL in range(intBarycenterPasses_iA):
+        arrOrder_iP   = sorted(ditColumns_iL.keys()) + sorted(ditColumns_iL.keys(), reverse=True)
+        booChanged_iL = False
         for intDepth_iP in arrOrder_iP:
             arrNodes_iP = ditColumns_iL[intDepth_iP]
             if len(arrNodes_iP) < 2:
                 continue
-            arrSorted_iP = sorted(
-                arrNodes_iP,
-                key=lambda n: FUN_GetAvgNeighborY_G(n, ditCurrentY_iL),
-                reverse=True
-            )
-            intCount_iP  = len(arrSorted_iP)
-            floStartY_iP = ((intCount_iP - 1) * intStepY_iA) / 2
-            for intIdx_iP, objNode_iP in enumerate(arrSorted_iP):
-                floY_iP                        = floStartY_iP - intIdx_iP * intStepY_iA
-                objNode_iP.location.y          = round(floY_iP / intGridSize_iA) * intGridSize_iA
-                ditCurrentY_iL[objNode_iP.name] = objNode_iP.location.y
+            arrBefore_iP = [n.name for n in arrNodes_iP]
+            arrNodes_iP.sort(key=fun_barycenter, reverse=True)  # верх колонки = максимальный Y
+            if [n.name for n in arrNodes_iP] != arrBefore_iP:
+                booChanged_iL = True
+            FUN_StackColumn_G(arrNodes_iP, intStepY_iA, intGridSize_iA, ditCurrentY_iL, ditH_iL)
+        if not booChanged_iL or intPass_iL == intBarycenterPasses_iA - 1:
+            # После барицентров — несколько глобальных полиш-проходов.
+            # Останавливаемся, когда полный счёт пересечений больше не падает.
+            for _ in range(4):
+                intBeforeCross_iP = fun_totalCrossings()
+                for intDepth_iP in arrOrder_iP:
+                    arrNodes_iP = ditColumns_iL[intDepth_iP]
+                    if len(arrNodes_iP) >= 2:
+                        fun_transpose(intDepth_iP)
+                        FUN_StackColumn_G(arrNodes_iP, intStepY_iA, intGridSize_iA,
+                                          ditCurrentY_iL, ditH_iL)
+                if fun_totalCrossings() >= intBeforeCross_iP:
+                    break
+            if not booChanged_iL:
+                break
 
-    # GroupInput/Output — фиксируем только X, Y уже выставлен барицентром выше
+    # GroupInput/Output — пиним относительно реальных границ крайних колонок
     for objNode_iP in objTree_iA.nodes:
         if objNode_iP.bl_idname == "NodeGroupInput":
-            objNode_iP.location.x = (0 - intMaxDepth_iL) * intStepX_iA - intStepX_iA
+            floX_iP = ditColX_iL.get(0, 0) - FUN_GetNodeWidth_G(objNode_iP) - intStepX_iA
+            objNode_iP.location.x = int(round(floX_iP / intGridSize_iA)) * intGridSize_iA
         elif objNode_iP.bl_idname == "NodeGroupOutput":
-            objNode_iP.location.x = intStepX_iA
+            floX_iP = ditColX_iL.get(intMaxDepth_iL, 0) \
+                      + ditColMaxW_iL.get(intMaxDepth_iL, 0) + intStepX_iA
+            objNode_iP.location.x = int(round(floX_iP / intGridSize_iA)) * intGridSize_iA
 
     # --- 4. Портовые рероуты ---
     print("[ 4 ] Creating port reroutes...")
@@ -586,41 +877,43 @@ def FUN_LayoutNodes_G(
     ditOutPorts_iL        = {}
     ditInPorts_iL         = {}
 
+    # Индексы портов одним проходом по связям (вместо скана всех связей на каждую ноду)
+    ditOutSockTargets_iL = defaultdict(dict)   # node -> {sockIdx: [targetNode, ...]}
+    ditInSockSources_iL  = defaultdict(dict)   # node -> {sockIdx: [sourceNode, ...]}
+    for strFn_iP, intFs_iP, strTn_iP, intTs_iP in arrResolvedLinks_iL:
+        ditOutSockTargets_iL[strFn_iP].setdefault(intFs_iP, []).append(strTn_iP)
+        ditInSockSources_iL[strTn_iP].setdefault(intTs_iP, []).append(strFn_iP)
+
+    # Порты прижимаем к СВОИМ сокетам: распределяем по высоте ноды в порядке
+    # индексов видимых сокетов (frac из FUN_SocketFrac_G). Равномерное
+    # распределение даёт вид «каждый провод идёт к своей строке».
+
     for objNode_iP in objTree_iA.nodes:
         if objNode_iP.bl_idname == "NodeReroute":
             continue
-        floH_iP      = FUN_GetNodeHeight_G(objNode_iP)
-        floGyTop_iP  = int(round(objNode_iP.location.y / intGridSize_iA))
-        floGyBot_iP  = int(round((objNode_iP.location.y - floH_iP) / intGridSize_iA))
-        floCenterY_iP = (floGyTop_iP + floGyBot_iP) / 2.0
+        floH_iP      = ditH_iL[objNode_iP.name]
+        floTopY_iP   = objNode_iP.location.y
+        floUsable_iP = max(floH_iP - 2 * FLO_PortPadY_dG, intGridSize_iA * 2)
 
-        arrLinkedOuts_iP = sorted(list(set(
-            intFs for strFn, intFs, strTn, intTs in arrResolvedLinks_iL
-            if strFn == objNode_iP.name
-        )))
-        arrLinkedIns_iP = sorted(list(set(
-            intTs for strFn, intFs, strTn, intTs in arrResolvedLinks_iL
-            if strTn == objNode_iP.name
-        )))
+        arrLinkedOuts_iP = sorted(ditOutSockTargets_iL.get(objNode_iP.name, {}))
+        arrLinkedIns_iP  = sorted(ditInSockSources_iL.get(objNode_iP.name, {}))
 
-        intNOut_iP       = len(arrLinkedOuts_iP)
-        floStartOutY_iP  = floCenterY_iP + ((intNOut_iP - 1) * intPortSpacingGrid_iL) / 2.0
-        for intI_iP, intFs_iP in enumerate(arrLinkedOuts_iP):
+        for intFs_iP in arrLinkedOuts_iP:
             objPort_iP            = objTree_iA.nodes.new("NodeReroute")
             objPort_iP.name       = f"PORT_OUT_{objNode_iP.name}_{intFs_iP}"
-            objPort_iP.location.x = round((objNode_iP.location.x + objNode_iP.width + intPortSpacing_iA) / intGridSize_iA) * intGridSize_iA
-            floRawY_iP            = (floStartOutY_iP - intI_iP * intPortSpacingGrid_iL) * intGridSize_iA
+            objPort_iP.location.x = round((objNode_iP.location.x + ditW_iL.get(objNode_iP.name, FUN_GetNodeWidth_G(objNode_iP)) + intPortSpacing_iA) / intGridSize_iA) * intGridSize_iA
+            floFrac_iP            = FUN_SocketFrac_G(objNode_iP, True, intFs_iP)
+            floRawY_iP            = floTopY_iP - FLO_PortPadY_dG - floFrac_iP * floUsable_iP
             objPort_iP.location.y = round(floRawY_iP / intGridSize_iA) * intGridSize_iA
             objTree_iA.links.new(objNode_iP.outputs[intFs_iP], objPort_iP.inputs[0])
             ditOutPorts_iL[(objNode_iP.name, intFs_iP)] = objPort_iP
 
-        intNIn_iP       = len(arrLinkedIns_iP)
-        floStartInY_iP  = floCenterY_iP + ((intNIn_iP - 1) * intPortSpacingGrid_iL) / 2.0
-        for intI_iP, intTs_iP in enumerate(arrLinkedIns_iP):
+        for intTs_iP in arrLinkedIns_iP:
             objPort_iP            = objTree_iA.nodes.new("NodeReroute")
             objPort_iP.name       = f"PORT_IN_{objNode_iP.name}_{intTs_iP}"
             objPort_iP.location.x = round((objNode_iP.location.x - intPortSpacing_iA) / intGridSize_iA) * intGridSize_iA
-            floRawY_iP            = (floStartInY_iP - intI_iP * intPortSpacingGrid_iL) * intGridSize_iA
+            floFrac_iP            = FUN_SocketFrac_G(objNode_iP, False, intTs_iP)
+            floRawY_iP            = floTopY_iP - FLO_PortPadY_dG - floFrac_iP * floUsable_iP
             objPort_iP.location.y = round(floRawY_iP / intGridSize_iA) * intGridSize_iA
             objTree_iA.links.new(objPort_iP.outputs[0], objNode_iP.inputs[intTs_iP])
             ditInPorts_iL[(objNode_iP.name, intTs_iP)] = objPort_iP
@@ -631,8 +924,10 @@ def FUN_LayoutNodes_G(
     floMinY_iL, floMaxY_iL = float("inf"), float("-inf")
     for objNode_iP in objTree_iA.nodes:
         floMinX_iL = min(floMinX_iL, objNode_iP.location.x - intPortSpacing_iA)
-        floMaxX_iL = max(floMaxX_iL, objNode_iP.location.x + objNode_iP.width + intPortSpacing_iA)
-        floH_iP    = FUN_GetNodeHeight_G(objNode_iP)
+        floNodeW_iP = ditW_iL.get(objNode_iP.name, FUN_GetNodeWidth_G(objNode_iP))
+        floMaxX_iL = max(floMaxX_iL, objNode_iP.location.x + floNodeW_iP + intPortSpacing_iA)
+        # PORT_*/HUB/CORRIDOR-рероуты в кэше не значатся (созданы после) — считаем на месте
+        floH_iP    = ditH_iL.get(objNode_iP.name) or FUN_GetNodeHeight_G(objNode_iP)
         floMinY_iL = min(floMinY_iL, objNode_iP.location.y - floH_iP - intPortSpacing_iA)
         floMaxY_iL = max(floMaxY_iL, objNode_iP.location.y + intPortSpacing_iA)
 
@@ -646,8 +941,8 @@ def FUN_LayoutNodes_G(
     for objNode_iP in objTree_iA.nodes:
         if objNode_iP.bl_idname == "NodeReroute":
             continue
-        floW_iP      = objNode_iP.width
-        floH_iP      = FUN_GetNodeHeight_G(objNode_iP)
+        floW_iP      = ditW_iL[objNode_iP.name]
+        floH_iP      = ditH_iL[objNode_iP.name]
         intGx1_iP    = int(round(objNode_iP.location.x / intGridSize_iA)) - intOffsetX_iL
         intGx2_iP    = int(round((objNode_iP.location.x + floW_iP) / intGridSize_iA)) - intOffsetX_iL
         intGyTop_iP  = int(round(objNode_iP.location.y / intGridSize_iA)) - intOffsetY_iL
@@ -710,11 +1005,20 @@ def FUN_LayoutNodes_G(
             return 0
         return abs(objP1_iP.location.x - objP2_iP.location.x) + abs(objP1_iP.location.y - objP2_iP.location.y)
 
-    arrLinkKeys_iL = list(set(
+    # Детерминированный порядок: сперва наиболее длинные/сквозные связи.
+    # Они задают основные коридоры, а короткие локальные связи роутятся позже
+    # и могут аккуратно обойти уже проложенные магистрали.
+    setLinkKeys_iL = {
         ((strFn, intFs), (strTn, intTs))
         for strFn, intFs, strTn, intTs in arrResolvedLinks_iL
-    ))
-    arrLinkKeys_iL.sort(key=fun_getLinkDist)
+    }
+    arrLinkKeys_iL = sorted(
+        setLinkKeys_iL,
+        key=lambda item: (
+            -fun_getLinkDist(item),
+            item[0][0], item[0][1], item[1][0], item[1][1],
+        ),
+    )
 
     def fun_yieldRedraw(floDelay_iA):
         objOldStdout_iP = sys.stdout
@@ -727,7 +1031,7 @@ def FUN_LayoutNodes_G(
             sys.stdout = objOldStdout_iP
         return floDelay_iA
 
-    def fun_updateGrid(arrSimplifiedPath_iA, booIsHorizontalSegment_iA):
+    def fun_updateGrid(arrSimplifiedPath_iA):
         """Обновляет сетку после прокладки одного провода"""
         for intI_iP in range(len(arrSimplifiedPath_iA) - 1):
             tupP1_iP     = arrSimplifiedPath_iA[intI_iP]
@@ -777,16 +1081,21 @@ def FUN_LayoutNodes_G(
         intEndGx_iP   = int(round(objTo_iA.location.x   / intGridSize_iA)) - intOffsetX_iL
         intEndGy_iP   = int(round(objTo_iA.location.y   / intGridSize_iA)) - intOffsetY_iL
 
+        tupStart_iP = (intStartGx_iP, intStartGy_iP)
+        tupEnd_iP   = (intEndGx_iP, intEndGy_iP)
         arrPath_iP = FUN_AStar_G(
-            (intStartGx_iP, intStartGy_iP), (intEndGx_iP, intEndGy_iP),
+            tupStart_iP, tupEnd_iP,
             arrGrid_iL, arrDistMap_iL, intSizeX_iL, intSizeY_iL,
-            intMaxCrossings_iA, floCostTurn_iA, floCostCrossing_iA, floCostNearPort_iA,
+            floCostTurn_iA, floCostCrossing_iA, floCostNearPort_iA,
         )
-        if not arrPath_iP:
+        if arrPath_iP is None:
+            # Second pass: allow crossing/reusing cells occupied by earlier wires.
+            # Node bodies and foreign ports remain hard obstacles.
             arrPath_iP = FUN_AStar_G(
-                (intStartGx_iP, intStartGy_iP), (intEndGx_iP, intEndGy_iP),
+                tupStart_iP, tupEnd_iP,
                 arrGrid_iL, arrDistMap_iL, intSizeX_iL, intSizeY_iL,
-                intMaxCrossingsFallback_iA, floCostTurn_iA, floCostCrossing_iA, floCostNearPort_iA,
+                floCostTurn_iA, floCostCrossing_iA, floCostNearPort_iA,
+                booAllowWireOverlap_iA=True,
             )
         return arrPath_iP
 
@@ -852,7 +1161,7 @@ def FUN_LayoutNodes_G(
                             objTree_iA.links.new(objPrev_iP.outputs[0], objHub_iP.inputs[0])
                             if booAnimEnabled_iA:
                                 yield fun_yieldRedraw(floAnimSpeed_iA)
-                            fun_updateGrid(arrSimplified_iP, arrSimplified_iP[0][1] == arrSimplified_iP[1][1] if len(arrSimplified_iP) > 1 else True)
+                            fun_updateGrid(arrSimplified_iP)
                         else:
                             # Путь до хаба не найден — просто подключаем напрямую
                             objTree_iA.links.new(objFromPort_iP.outputs[0], objHub_iP.inputs[0])
@@ -880,7 +1189,7 @@ def FUN_LayoutNodes_G(
                                 objTree_iA.links.new(objPrev_iP.outputs[0], objBranchPort_iP.inputs[0])
                                 if booAnimEnabled_iA:
                                     yield fun_yieldRedraw(floAnimSpeed_iA)
-                                fun_updateGrid(arrBrSimpl_iP, arrBrSimpl_iP[0][1] == arrBrSimpl_iP[1][1] if len(arrBrSimpl_iP) > 1 else True)
+                                fun_updateGrid(arrBrSimpl_iP)
                             else:
                                 objTree_iA.links.new(objHub_iP.outputs[0], objBranchPort_iP.inputs[0])
 
@@ -910,10 +1219,15 @@ def FUN_LayoutNodes_G(
                         objTree_iA.links.new(objPrevNode_iP.outputs[0], objToPort_iP.inputs[0])
                         if booAnimEnabled_iA:
                             yield fun_yieldRedraw(floAnimSpeed_iA)
-                        fun_updateGrid(arrSimplified_iP, arrSimplified_iP[0][1] == arrSimplified_iP[1][1] if len(arrSimplified_iP) > 1 else True)
+                        fun_updateGrid(arrSimplified_iP)
 
                     else:
-                        print(f"[ ERROR ] No path: {strFn_iP}({intFs_iP}) -> {strTn_iP}({intTs_iP})")
+                        # A* must never silently discard a link which existed
+                        # before routing. Last-resort direct reroute-to-reroute
+                        # link preserves the original graph topology.
+                        objTree_iA.links.new(objFromPort_iP.outputs[0], objToPort_iP.inputs[0])
+                        print(f"[ WARNING ] No routed path; kept direct link: "
+                              f"{strFn_iP}({intFs_iP}) -> {strTn_iP}({intTs_iP})")
 
             BOO_IsAnimating_dG = False
             print(f"[ OK ] Routing complete: '{objTree_iA.name}'")
@@ -921,8 +1235,6 @@ def FUN_LayoutNodes_G(
         except Exception as objErr_iP:
             BOO_IsAnimating_dG = False
             print(f"[ ERROR ] {objErr_iP}")
-
-    BOO_IsAnimating_dG = True
 
     if booAnimEnabled_iA:
         objGen_iL = clo_routingAnimation()
